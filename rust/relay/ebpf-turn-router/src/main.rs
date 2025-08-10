@@ -84,7 +84,8 @@ pub fn handle_turn(ctx: XdpContext) -> u32 {
     try_handle_turn(&ctx).unwrap_or_else(|e| match e {
         Error::NotIp | Error::NotUdp => xdp_action::XDP_PASS,
 
-        Error::PacketTooShort
+        Error::PacketTooLong
+        | Error::PacketTooShort
         | Error::NotTurn
         | Error::NotAChannelDataMessage
         | Error::Ipv4PacketWithOptions
@@ -98,7 +99,7 @@ pub fn handle_turn(ctx: XdpContext) -> u32 {
 
         Error::BadChannelDataLength
         | Error::XdpStoreBytesFailed(_)
-        | Error::XdpAdjustHeadFailed(_)
+        | Error::XdpAdjustTailFailed(_)
         | Error::XdpLoadBytesFailed(_) => {
             warn!(&ctx, "Dropping packet: {}", e);
 

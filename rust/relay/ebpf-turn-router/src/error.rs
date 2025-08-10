@@ -2,6 +2,7 @@ use core::num::NonZeroUsize;
 
 #[derive(Debug, Clone, Copy)]
 pub enum Error {
+    PacketTooLong,
     PacketTooShort,
     NotUdp,
     NotTurn,
@@ -13,7 +14,7 @@ pub enum Error {
     NoEntry(SupportedChannel),
     UnsupportedChannel(UnsupportedChannel),
     XdpLoadBytesFailed(i64),
-    XdpAdjustHeadFailed(i64),
+    XdpAdjustTailFailed(i64),
     XdpStoreBytesFailed(i64),
 }
 
@@ -37,6 +38,7 @@ impl aya_log_ebpf::WriteToBuf for Error {
     #[inline(always)]
     fn write(self, buf: &mut [u8]) -> Option<NonZeroUsize> {
         match self {
+            Error::PacketTooLong => "Packet is too long".write(buf),
             Error::PacketTooShort => "Packet is too short".write(buf),
             Error::NotUdp => "Not a UDP packet".write(buf),
             Error::NotTurn => "Not TURN traffic".write(buf),
@@ -79,10 +81,10 @@ impl aya_log_ebpf::WriteToBuf for Error {
 
                 NonZeroUsize::new(written)
             }
-            Error::XdpAdjustHeadFailed(ret) => {
+            Error::XdpAdjustTailFailed(ret) => {
                 let mut written = 0;
 
-                written += "Failed to adjust head: ".write(buf)?.get();
+                written += "Failed to adjust tail: ".write(buf)?.get();
                 written += ret.write(buf)?.get();
 
                 NonZeroUsize::new(written)
