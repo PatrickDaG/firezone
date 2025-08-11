@@ -91,7 +91,6 @@ pub fn handle_turn(ctx: XdpContext) -> u32 {
         | Error::NotAChannelDataMessage
         | Error::Ipv4PacketWithOptions
         | Error::NoMacAddress
-        | Error::UnsupportedChannel(_)
         | Error::NoEntry(_) => {
             debug!(&ctx, "Passing packet to userspace: {}", e);
             xdp_action::XDP_PASS
@@ -100,6 +99,7 @@ pub fn handle_turn(ctx: XdpContext) -> u32 {
         Error::BadChannelDataLength
         | Error::XdpStoreBytesFailed(_)
         | Error::XdpAdjustTailFailed(_)
+        | Error::UnsupportedChannel(_)
         | Error::XdpLoadBytesFailed(_) => {
             warn!(&ctx, "Dropping packet: {}", e);
             xdp_action::XDP_DROP
