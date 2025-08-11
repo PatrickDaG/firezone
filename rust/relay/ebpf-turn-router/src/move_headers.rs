@@ -1,9 +1,8 @@
 use aya_ebpf::{
     cty::c_void,
-    helpers::{bpf_xdp_adjust_tail, bpf_xdp_load_bytes, bpf_xdp_store_bytes},
+    helpers::{bpf_xdp_adjust_head, bpf_xdp_adjust_tail, bpf_xdp_load_bytes, bpf_xdp_store_bytes},
     programs::XdpContext,
 };
-use aya_log_ebpf::*;
 use network_types::{
     eth::EthHdr,
     ip::{Ipv4Hdr, Ipv6Hdr},
@@ -11,12 +10,6 @@ use network_types::{
 };
 
 use crate::{channel_data::CdHdr, error::Error};
-
-// We only process packets from the Internet
-const MTU: usize = 1500;
-
-// How many bytes at a time to shift the payload when adding / removing channel data headers
-const CHUNK_SIZE: usize = 32;
 
 #[inline(always)]
 pub fn add_channel_data_header_ipv4(ctx: &XdpContext, header: CdHdr) -> Result<(), Error> {
@@ -30,12 +23,12 @@ pub fn add_channel_data_header_ipv6(ctx: &XdpContext, header: CdHdr) -> Result<(
 
 #[inline(always)]
 pub fn remove_channel_data_header_ipv4(ctx: &XdpContext) -> Result<(), Error> {
-    remove_channel_data_header::<{ Ipv4Hdr::LEN }>(ctx)
+    move_headers::<{ CdHdr::LEN as i32 }, { Ipv4Hdr::LEN }>(ctx)
 }
 
 #[inline(always)]
 pub fn remove_channel_data_header_ipv6(ctx: &XdpContext) -> Result<(), Error> {
-    remove_channel_data_header::<{ Ipv6Hdr::LEN }>(ctx)
+    move_headers::<{ CdHdr::LEN as i32 }, { Ipv6Hdr::LEN }>(ctx)
 }
 
 /// Adds a channel data header to the UDP payload by extending the packet at the tail
@@ -45,6 +38,12 @@ fn add_channel_data_header<const IP_HEADER_LEN: usize>(
     ctx: &XdpContext,
     header: CdHdr,
 ) -> Result<(), Error> {
+    // We only process packets from the Internet
+    const MTU: usize = 1500;
+
+    // How many bytes at a time to shift the payload when adding / removing channel data headers
+    const CHUNK_SIZE: usize = 32;
+
     let data_start = ctx.data();
     let data_end = ctx.data_end();
     let payload_offset = EthHdr::LEN + IP_HEADER_LEN + UdpHdr::LEN;
@@ -88,56 +87,6 @@ fn add_channel_data_header<const IP_HEADER_LEN: usize>(
 
     // Write the channel data header at the start of the UDP payload
     write_header_at_offset(ctx, &header, payload_offset as u32)
-}
-
-/// Removes a channel data header from the UDP payload by shifting the payload forward
-/// in 32-byte chunks (plus a small tail) and then shrinking the packet at the tail.
-#[inline(always)]
-fn remove_channel_data_header<const IP_HEADER_LEN: usize>(ctx: &XdpContext) -> Result<(), Error> {
-    let data_start = ctx.data();
-    let data_end = ctx.data_end();
-    let payload_offset = EthHdr::LEN + IP_HEADER_LEN + UdpHdr::LEN;
-    let payload_len = data_end - data_start - payload_offset;
-
-    // Sanity check to help verifier
-    if data_start + payload_offset > data_end {
-        return Err(Error::PacketTooLong);
-    }
-
-    // Constant loop bound to help verifier
-    let max_iterations = (MTU / payload_offset) / CHUNK_SIZE + 1;
-
-    // Copy forward over the header space
-    let mut processed = 0;
-    let mut loop_count = 0;
-
-    // Full 32-byte blocks
-    while (processed + CHUNK_SIZE) <= payload_len && loop_count <= max_iterations {
-        let src = payload_offset + CdHdr::LEN + processed;
-        let dst = src - CdHdr::LEN;
-
-        copy_n::<32>(ctx, src, dst)?;
-
-        processed += CHUNK_SIZE;
-        loop_count += 1;
-    }
-
-    // Tail 1..31 bytes
-    let remaining = payload_len - processed;
-    if remaining > 0 && loop_count < max_iterations {
-        let mut src = payload_offset + CdHdr::LEN + processed;
-        let mut dst = src - CdHdr::LEN;
-
-        tail_copy(ctx, &mut src, &mut dst, remaining)?;
-    }
-
-    // Shrink the packet to remove the now-unused space
-    let ret = unsafe { bpf_xdp_adjust_tail(ctx.ctx, -(CdHdr::LEN as i32)) };
-    if ret < 0 {
-        return Err(Error::XdpAdjustTailFailed(ret));
-    }
-
-    Ok(())
 }
 
 /// Copy N bytes (N is a compile-time constant) from `src` to `dst`.
@@ -207,6 +156,42 @@ fn write_header_at_offset(ctx: &XdpContext, header: &CdHdr, offset: u32) -> Resu
     let header_ptr = header as *const _ as *mut c_void;
 
     let ret = unsafe { bpf_xdp_store_bytes(ctx.ctx, offset, header_ptr, CdHdr::LEN as u32) };
+    if ret < 0 {
+        return Err(Error::XdpStoreBytesFailed(ret));
+    }
+
+    Ok(())
+}
+
+#[inline(always)]
+fn move_headers<const DELTA: i32, const IP_HEADER_LEN: usize>(
+    ctx: &XdpContext,
+) -> Result<(), Error> {
+    // Scratch space for our headers.
+    // IPv6 headers are always 40 bytes long.
+    // IPv4 headers are between 20 and 60 bytes long.
+    // We restrict the eBPF program to only handle 20 byte long IPv4 headers.
+    // Therefore, we only need to reserver space for IPv6 headers.
+    //
+    // Ideally, we would just use the const-generic argument here but that is not yet supported ...
+    let mut headers = [0u8; EthHdr::LEN + Ipv6Hdr::LEN + UdpHdr::LEN];
+
+    let headers_ptr = headers.as_mut_ptr() as *mut c_void;
+    let headers_len = (EthHdr::LEN + IP_HEADER_LEN + UdpHdr::LEN) as u32;
+
+    // Copy headers into buffer.
+    let ret = unsafe { bpf_xdp_load_bytes(ctx.ctx, 0, headers_ptr, headers_len) };
+    if ret < 0 {
+        return Err(Error::XdpLoadBytesFailed(ret));
+    }
+
+    let ret = unsafe { bpf_xdp_adjust_head(ctx.ctx, DELTA) };
+    if ret < 0 {
+        return Err(Error::XdpAdjustHeadFailed(ret));
+    }
+
+    // Copy the headers back.
+    let ret = unsafe { bpf_xdp_store_bytes(ctx.ctx, 0, headers_ptr, headers_len) };
     if ret < 0 {
         return Err(Error::XdpStoreBytesFailed(ret));
     }

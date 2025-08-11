@@ -14,6 +14,7 @@ pub enum Error {
     NoEntry(SupportedChannel),
     UnsupportedChannel(UnsupportedChannel),
     XdpLoadBytesFailed(i64),
+    XdpAdjustHeadFailed(i64),
     XdpAdjustTailFailed(i64),
     XdpStoreBytesFailed(i64),
 }
@@ -77,6 +78,14 @@ impl aya_log_ebpf::WriteToBuf for Error {
                 let mut written = 0;
 
                 written += "Failed to load bytes: ".write(buf)?.get();
+                written += ret.write(buf)?.get();
+
+                NonZeroUsize::new(written)
+            }
+            Error::XdpAdjustHeadFailed(ret) => {
+                let mut written = 0;
+
+                written += "Failed to adjust head: ".write(buf)?.get();
                 written += ret.write(buf)?.get();
 
                 NonZeroUsize::new(written)

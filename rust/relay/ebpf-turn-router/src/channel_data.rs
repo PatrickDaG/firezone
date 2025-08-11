@@ -48,6 +48,9 @@ impl<'a> ChannelData<'a> {
         u16::from_be_bytes(self.inner.number)
     }
 
+    pub fn length(&self) -> u16 {
+        u16::from_be_bytes(self.inner.length)
+    }
 }
 
 #[repr(C)]

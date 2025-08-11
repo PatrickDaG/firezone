@@ -1,10 +1,12 @@
 use crate::{Error, checksum::ChecksumUpdate, ref_mut_at::ref_mut_at};
 use aya_ebpf::programs::XdpContext;
+use aya_log_ebpf::debug;
 use network_types::{eth::EthHdr, udp::UdpHdr};
 
 /// Represents a UDP header within our packet.
 pub struct Udp<'a> {
     inner: &'a mut UdpHdr,
+    ctx: &'a XdpContext,
 }
 
 impl<'a> Udp<'a> {
@@ -14,6 +16,7 @@ impl<'a> Udp<'a> {
     #[inline(always)]
     pub unsafe fn parse(ctx: &'a XdpContext, ip_header_length: usize) -> Result<Self, Error> {
         Ok(Self {
+            ctx,
             // Safety: We are forwarding the constraint.
             inner: unsafe { ref_mut_at::<UdpHdr>(ctx, EthHdr::LEN + ip_header_length) }?,
         })
@@ -31,20 +34,34 @@ impl<'a> Udp<'a> {
         u16::from_be_bytes(self.inner.len)
     }
 
+    pub fn payload_len(&self) -> u16 {
+        self.len() - UdpHdr::LEN as u16
+    }
+
     /// Update this packet with a new source, destination, and length.
+    #[inline(always)]
     pub fn update(
         self,
         ip_pseudo_header: ChecksumUpdate,
         new_src: u16,
         new_dst: u16,
         new_len: u16,
+        channel_number: u16,
+        channel_data_len: u16,
     ) {
         let src = self.src();
         let dst = self.dst();
         let len = self.len();
 
-        // Channel data header changes are handled in the calling functions
-        // This simplifies the parameter count for eBPF register constraints
+        let payload_checksum_update = if new_len > len {
+            ChecksumUpdate::default()
+                .add_u16(channel_number)
+                .add_u16(channel_data_len)
+        } else {
+            ChecksumUpdate::default()
+                .remove_u16(channel_number)
+                .remove_u16(channel_data_len)
+        };
 
         self.inner.source = new_src.to_be_bytes();
         self.inner.dest = new_dst.to_be_bytes();
@@ -55,6 +72,7 @@ impl<'a> Udp<'a> {
         if crate::config::udp_checksum_enabled() {
             self.inner.check = ChecksumUpdate::new(u16::from_be_bytes(self.inner.check))
                 .add_update(ip_pseudo_header)
+                .add_update(payload_checksum_update)
                 .remove_u16(len)
                 .add_u16(new_len)
                 .remove_u16(src)
@@ -67,6 +85,15 @@ impl<'a> Udp<'a> {
             self.inner.check = [0, 0];
         }
 
-        // Debug logging handled in calling functions to avoid eBPF argument limits
+        debug!(
+            self.ctx,
+            "UDP header update: src {} -> {}; dst {} -> {}; len {} -> {}",
+            src,
+            new_src,
+            dst,
+            new_dst,
+            len,
+            new_len,
+        );
     }
 }
