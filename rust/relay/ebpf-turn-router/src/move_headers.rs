@@ -3,6 +3,7 @@ use aya_ebpf::{
     helpers::{bpf_xdp_adjust_tail, bpf_xdp_load_bytes, bpf_xdp_store_bytes},
     programs::XdpContext,
 };
+use aya_log_ebpf::*;
 use network_types::{
     eth::EthHdr,
     ip::{Ipv4Hdr, Ipv6Hdr},
@@ -38,95 +39,99 @@ pub fn remove_channel_data_header_ipv6(ctx: &XdpContext) -> Result<(), Error> {
 }
 
 /// Adds a channel data header to the UDP payload by extending the packet at the tail
-/// and shifting the UDP payload backwards in CHUNK_SIZE chunks.
+/// and shifting the UDP payload backwards in 32-byte chunks (plus a small tail).
 #[inline(always)]
 fn add_channel_data_header<const IP_HEADER_LEN: usize>(
     ctx: &XdpContext,
     header: CdHdr,
 ) -> Result<(), Error> {
-    let headers_len = EthHdr::LEN + IP_HEADER_LEN + UdpHdr::LEN;
-    let max_payload = MTU - headers_len;
-    let payload_start = ctx.data() + headers_len;
-    let payload_len = ctx.data_end() - payload_start;
+    let data_start = ctx.data();
+    let data_end = ctx.data_end();
+    let payload_offset = EthHdr::LEN + IP_HEADER_LEN + UdpHdr::LEN;
+    let payload_len = data_end - data_start - payload_offset;
 
-    // Sanity check: keep verifier happy
-    if payload_len > max_payload {
+    // Sanity check to help verifier
+    if data_start + payload_offset > data_end {
         return Err(Error::PacketTooLong);
     }
 
-    // Need an upper bound for the verifier that isn't dependent on variable inputs like payload
-    let max_iterations = (MTU - headers_len) / CHUNK_SIZE + 2;
+    // Constant loop bound to help verifier
+    let max_iterations = (MTU - payload_offset) / CHUNK_SIZE + 1;
 
-    // Extend the packet at the tail to make room for the header
+    // Extend the packet to make room for the header
     let ret = unsafe { bpf_xdp_adjust_tail(ctx.ctx, CdHdr::LEN as i32) };
     if ret < 0 {
         return Err(Error::XdpAdjustTailFailed(ret));
     }
 
-    // Shift the UDP payload backwards by CdHdr::LEN bytes in CHUNK_SIZE chunks (starting from the end)
-    // If the payload is 0, we'll skip this and go directly to writing the header
-    let mut remaining_payload = payload_len;
+    // Move full 32-byte blocks from end to start
+    let mut remaining = payload_len;
     let mut loop_count = 0;
 
-    while remaining_payload > 0 && loop_count < max_iterations {
-        // Clamp the chunk size to the remaining_payload
-        let chunk_size = if remaining_payload < CHUNK_SIZE {
-            remaining_payload
-        } else {
-            CHUNK_SIZE
-        };
+    while remaining >= CHUNK_SIZE && loop_count <= max_iterations {
+        let src = payload_offset + remaining - CHUNK_SIZE;
+        let dst = src + CdHdr::LEN;
 
-        let src_offset = payload_start + remaining_payload - chunk_size;
-        let dst_offset = src_offset + CdHdr::LEN;
+        copy_n::<32>(ctx, src, dst)?;
 
-        shift_chunk(ctx, src_offset, dst_offset, chunk_size)?;
-
-        remaining_payload -= chunk_size;
+        remaining -= CHUNK_SIZE;
         loop_count += 1;
+    }
+
+    // Tail: move remaining 1..31 bytes using fixed constants {16,8,4,2,1}
+    if remaining > 0 && loop_count < max_iterations {
+        let mut src = payload_offset;
+        let mut dst = src + CdHdr::LEN;
+
+        tail_copy(ctx, &mut src, &mut dst, remaining)?;
     }
 
     // Write the channel data header at the start of the UDP payload
-    write_header_at_offset(ctx, &header, payload_start as u32)
+    write_header_at_offset(ctx, &header, payload_offset as u32)
 }
 
 /// Removes a channel data header from the UDP payload by shifting the payload forward
-/// in 4-byte chunks and shrinking the packet at the tail.
+/// in 32-byte chunks (plus a small tail) and then shrinking the packet at the tail.
 #[inline(always)]
 fn remove_channel_data_header<const IP_HEADER_LEN: usize>(ctx: &XdpContext) -> Result<(), Error> {
-    let headers_len = EthHdr::LEN + IP_HEADER_LEN + UdpHdr::LEN;
-    let max_payload = MTU - headers_len;
-    let payload_start = ctx.data() + headers_len;
-    let payload_len = ctx.data_end() - payload_start;
+    let data_start = ctx.data();
+    let data_end = ctx.data_end();
+    let payload_offset = EthHdr::LEN + IP_HEADER_LEN + UdpHdr::LEN;
+    let payload_len = data_end - data_start - payload_offset;
 
-    if payload_len > max_payload {
+    // Sanity check to help verifier
+    if data_start + payload_offset > data_end {
         return Err(Error::PacketTooLong);
     }
 
-    // Need an upper bound for the verifier that isn't dependent on variable inputs like payload
-    let max_iterations = (MTU - headers_len) / CHUNK_SIZE + 2;
+    // Constant loop bound to help verifier
+    let max_iterations = (MTU / payload_offset) / CHUNK_SIZE + 1;
 
-    // Shift the payload after the channel data header forward (overwriting the header) in 4-byte chunks
-    let mut bytes_processed = 0;
+    // Copy forward over the header space
+    let mut processed = 0;
     let mut loop_count = 0;
 
-    while bytes_processed < payload_len && loop_count < max_iterations {
-        let remaining_payload = payload_len - bytes_processed;
+    // Full 32-byte blocks
+    while (processed + CHUNK_SIZE) <= payload_len && loop_count <= max_iterations {
+        let src = payload_offset + CdHdr::LEN + processed;
+        let dst = src - CdHdr::LEN;
 
-        let chunk_size = if remaining_payload < CHUNK_SIZE {
-            remaining_payload
-        } else {
-            CHUNK_SIZE
-        };
+        copy_n::<32>(ctx, src, dst)?;
 
-        let src_offset = payload_start + bytes_processed + chunk_size;
-        let dst_offset = src_offset - chunk_size;
-
-        shift_chunk(ctx, src_offset, dst_offset, chunk_size)?;
-        bytes_processed += chunk_size;
+        processed += CHUNK_SIZE;
         loop_count += 1;
     }
 
-    // Shrink the packet at the tail to remove the now-unused space
+    // Tail 1..31 bytes
+    let remaining = payload_len - processed;
+    if remaining > 0 && loop_count < max_iterations {
+        let mut src = payload_offset + CdHdr::LEN + processed;
+        let mut dst = src - CdHdr::LEN;
+
+        tail_copy(ctx, &mut src, &mut dst, remaining)?;
+    }
+
+    // Shrink the packet to remove the now-unused space
     let ret = unsafe { bpf_xdp_adjust_tail(ctx.ctx, -(CdHdr::LEN as i32)) };
     if ret < 0 {
         return Err(Error::XdpAdjustTailFailed(ret));
@@ -135,38 +140,64 @@ fn remove_channel_data_header<const IP_HEADER_LEN: usize>(ctx: &XdpContext) -> R
     Ok(())
 }
 
-/// Helper function to shift a chunk of data from src_offset to dst_offset
+/// Copy N bytes (N is a compile-time constant) from `src` to `dst`.
 #[inline(always)]
-fn shift_chunk(
-    ctx: &XdpContext,
-    src_offset: usize,
-    dst_offset: usize,
-    chunk_size: usize,
-) -> Result<(), Error> {
-    // Use fixed 4-byte buffer - verifier friendly
-    let mut chunk = [0u8; 4];
-    let chunk_ptr = chunk.as_mut_ptr() as *mut c_void;
+fn copy_n<const N: usize>(ctx: &XdpContext, src: usize, dst: usize) -> Result<(), Error> {
+    // Buffer for moving bytes
+    let mut buf = [0u8; N];
+    let p = buf.as_mut_ptr() as *mut c_void;
 
-    // Keep verifier happy
-    let size = match chunk_size {
-        0 => {
-            return Err(Error::PacketTooShort);
-        }
-        _ => chunk_size,
-    } as u32;
-
-    // Load chunk from source
-    let ret = unsafe { bpf_xdp_load_bytes(ctx.ctx, src_offset as u32, chunk_ptr, size) };
+    // Helpers with constant lengths; verifier sees N as an immediate
+    let ret = unsafe { bpf_xdp_load_bytes(ctx.ctx, src as u32, p, N as u32) };
     if ret < 0 {
         return Err(Error::XdpLoadBytesFailed(ret));
     }
 
-    // Store chunk at destination
-    let ret = unsafe { bpf_xdp_store_bytes(ctx.ctx, dst_offset as u32, chunk_ptr, size) };
+    let ret = unsafe { bpf_xdp_store_bytes(ctx.ctx, dst as u32, p, N as u32) };
     if ret < 0 {
         return Err(Error::XdpStoreBytesFailed(ret));
     }
 
+    Ok(())
+}
+
+/// Copy a tail of 1..31 bytes using a greedy set of constant-sized moves.
+/// This guarantees every helper sees len ∈ {16,8,4,2,1} (never 0) to appease the verifier.
+#[inline(always)]
+fn tail_copy(
+    ctx: &XdpContext,
+    src: &mut usize,
+    dst: &mut usize,
+    mut n: usize,
+) -> Result<(), Error> {
+    if n >= 16 {
+        copy_n::<16>(ctx, *src, *dst)?;
+        *src += 16;
+        *dst += 16;
+        n -= 16;
+    }
+    if n >= 8 {
+        copy_n::<8>(ctx, *src, *dst)?;
+        *src += 8;
+        *dst += 8;
+        n -= 8;
+    }
+    if n >= 4 {
+        copy_n::<4>(ctx, *src, *dst)?;
+        *src += 4;
+        *dst += 4;
+        n -= 4;
+    }
+    if n >= 2 {
+        copy_n::<2>(ctx, *src, *dst)?;
+        *src += 2;
+        *dst += 2;
+        n -= 2;
+    }
+    if n >= 1 {
+        copy_n::<1>(ctx, *src, *dst)?;
+        // *src += 1; *dst += 1; n -= 1; // not needed after final step
+    }
     Ok(())
 }
 

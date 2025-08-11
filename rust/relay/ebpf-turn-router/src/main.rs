@@ -10,6 +10,7 @@ use aya_ebpf::{
 };
 use aya_log_ebpf::*;
 use channel_data::{CdHdr, ChannelData};
+use core::net::Ipv6Addr;
 use ebpf_shared::{ClientAndChannelV4, ClientAndChannelV6, PortAndPeerV4, PortAndPeerV6};
 use error::{SupportedChannel, UnsupportedChannel};
 use eth::Eth;
@@ -93,7 +94,6 @@ pub fn handle_turn(ctx: XdpContext) -> u32 {
         | Error::UnsupportedChannel(_)
         | Error::NoEntry(_) => {
             debug!(&ctx, "Passing packet to userspace: {}", e);
-
             xdp_action::XDP_PASS
         }
 
@@ -102,20 +102,29 @@ pub fn handle_turn(ctx: XdpContext) -> u32 {
         | Error::XdpAdjustTailFailed(_)
         | Error::XdpLoadBytesFailed(_) => {
             warn!(&ctx, "Dropping packet: {}", e);
-
             xdp_action::XDP_DROP
         }
     })
 }
 
-#[inline(always)]
 fn try_handle_turn(ctx: &XdpContext) -> Result<u32, Error> {
+    // Early bounds check - minimum UDP packet is 42 bytes (IPv4) or 62 bytes (IPv6)
+    if ctx.data_end() - ctx.data() < 42 {
+        return Err(Error::PacketTooShort);
+    }
+
     // Safety: This is the only instance of `Eth`.
     let eth = unsafe { Eth::parse(ctx) }?;
 
     match eth.ether_type() {
         EtherType::Ipv4 => try_handle_turn_ipv4(ctx, eth)?,
-        EtherType::Ipv6 => try_handle_turn_ipv6(ctx, eth)?,
+        EtherType::Ipv6 => {
+            // IPv6 packets need to be at least 62 bytes
+            if ctx.data_end() - ctx.data() < 62 {
+                return Err(Error::PacketTooShort);
+            }
+            try_handle_turn_ipv6(ctx, eth)?
+        }
         _ => return Err(Error::NotIp),
     };
 
@@ -124,94 +133,89 @@ fn try_handle_turn(ctx: &XdpContext) -> Result<u32, Error> {
     Ok(xdp_action::XDP_TX)
 }
 
-#[inline(always)]
 fn try_handle_turn_ipv4(ctx: &XdpContext, eth: Eth) -> Result<(), Error> {
     // Safety: This is the only instance of `Ip4`.
     let ipv4 = unsafe { Ip4::parse(ctx) }?;
-
-    eth::save_mac_for_ipv4(ipv4.src(), eth.src());
-    eth::save_mac_for_ipv4(ipv4.dst(), eth.dst());
 
     if ipv4.protocol() != IpProto::Udp {
         return Err(Error::NotUdp);
     }
 
     // Safety: This is the only instance of `Udp` in this scope.
-    let udp = unsafe { Udp::parse(ctx, Ipv4Hdr::LEN) }?; // TODO: Change the API so we parse the UDP header _from_ the ipv4 struct?
-    let udp_payload_len = udp.payload_len();
+    let udp = unsafe { Udp::parse(ctx, Ipv4Hdr::LEN) }?;
 
-    trace!(
-        ctx,
-        "New packet from {:i}:{} for {:i}:{} with UDP payload {}",
-        ipv4.src(),
-        udp.src(),
-        ipv4.dst(),
-        udp.dst(),
-        udp_payload_len
-    );
+    // Early port filtering
+    let dst_port = udp.dst();
+    if dst_port != 3478 && !config::allocation_range().contains(&dst_port) {
+        return Err(Error::NotTurn);
+    }
 
-    if config::allocation_range().contains(&udp.dst()) {
+    // Save MAC addresses only after confirming we'll process the packet
+    eth::save_mac_for_ipv4(ipv4.src(), eth.src());
+    eth::save_mac_for_ipv4(ipv4.dst(), eth.dst());
+
+    let udp_payload_len = udp.len() - UdpHdr::LEN as u16;
+
+    if config::allocation_range().contains(&dst_port) {
         try_handle_ipv4_udp_to_channel_data(ctx, eth, ipv4, udp)?;
         stats::emit_data_relayed(ctx, udp_payload_len);
-
-        return Ok(());
-    }
-
-    if udp.dst() == 3478 {
+    } else {
         try_handle_ipv4_channel_data_to_udp(ctx, eth, ipv4, udp)?;
         stats::emit_data_relayed(ctx, udp_payload_len - CdHdr::LEN as u16);
-
-        return Ok(());
     }
 
-    Err(Error::NotTurn)
+    Ok(())
 }
 
-#[inline(always)]
 fn try_handle_ipv4_channel_data_to_udp(
     ctx: &XdpContext,
     eth: Eth,
     ipv4: Ip4,
     udp: Udp,
 ) -> Result<(), Error> {
-    // Safety: This is the only instance of `Udp` in this scope.
+    // Safety: This is the only instance of `ChannelData` in this scope.
     let cd = unsafe { ChannelData::parse(ctx, Ipv4Hdr::LEN) }?;
 
     let key = ClientAndChannelV4::new(ipv4.src(), udp.src(), cd.number());
 
-    // SAFETY: ???
     let port_and_peer = unsafe { CHAN_TO_UDP_44.get(&key) }.ok_or_else(|| {
         if unsafe { CHAN_TO_UDP_46.get(&key) }.is_some() {
             return Error::UnsupportedChannel(UnsupportedChannel::ChanToUdp46);
         }
-
         Error::NoEntry(SupportedChannel::ChanToUdp44)
     })?;
 
-    let new_src = ipv4.dst(); // The IP we received the packet on will be the new source IP.
-    let new_dst = port_and_peer.peer_ip();
-    let new_ipv4_total_len = ipv4.total_len() - CdHdr::LEN as u16;
+    let peer_ip = port_and_peer.peer_ip();
+    let old_dst = ipv4.dst();
+    let old_total_len = ipv4.total_len();
+    let old_udp_len = udp.len();
 
-    eth.update(new_dst)?;
+    eth.update(peer_ip)?;
 
-    let pseudo_header = ipv4.update(new_src, new_dst, new_ipv4_total_len);
+    let pseudo_header = ipv4.update(old_dst, peer_ip, old_total_len - CdHdr::LEN as u16);
 
-    let new_udp_len = udp.len() - CdHdr::LEN as u16;
+    debug!(
+        ctx,
+        "UDP update: {}:{} -> {}:{}, len {} -> {}",
+        udp.src(),
+        udp.dst(),
+        port_and_peer.allocation_port(),
+        port_and_peer.peer_port(),
+        old_udp_len,
+        old_udp_len - CdHdr::LEN as u16
+    );
+
     udp.update(
         pseudo_header,
         port_and_peer.allocation_port(),
         port_and_peer.peer_port(),
-        new_udp_len,
-        cd.number(),
-        cd.length(),
+        old_udp_len - CdHdr::LEN as u16,
     );
 
     remove_channel_data_header_ipv4(ctx)?;
-
     Ok(())
 }
 
-#[inline(always)]
 fn try_handle_ipv4_udp_to_channel_data(
     ctx: &XdpContext,
     eth: Eth,
@@ -224,91 +228,86 @@ fn try_handle_ipv4_udp_to_channel_data(
         if unsafe { UDP_TO_CHAN_46.get(&key) }.is_some() {
             return Error::UnsupportedChannel(UnsupportedChannel::UdpToChan46);
         }
-
         Error::NoEntry(SupportedChannel::UdpToChan44)
     })?;
 
-    let new_src = ipv4.dst(); // The IP we received the packet on will be the new source IP.
-    let new_dst = client_and_channel.client_ip();
-    let new_ipv4_total_len = ipv4.total_len() + CdHdr::LEN as u16;
+    let client_ip = client_and_channel.client_ip();
+    let old_dst = ipv4.dst();
+    let old_total_len = ipv4.total_len();
 
-    eth.update(new_dst)?;
+    eth.update(client_ip)?;
 
-    let pseudo_header = ipv4.update(new_src, new_dst, new_ipv4_total_len);
+    let pseudo_header = ipv4.update(old_dst, client_ip, old_total_len + CdHdr::LEN as u16);
 
     let udp_len = udp.len();
-    let new_udp_len = udp_len + CdHdr::LEN as u16;
 
-    let channel_number = client_and_channel.channel();
-    let channel_data_length = udp_len - UdpHdr::LEN as u16; // The `length` field in the UDP header includes the header itself. For the channel-data field, we only want the length of the payload.
+    debug!(
+        ctx,
+        "UDP update: {}:{} -> {}:{}, len {} -> {}",
+        udp.src(),
+        udp.dst(),
+        3478,
+        client_and_channel.client_port(),
+        udp_len,
+        udp_len + CdHdr::LEN as u16
+    );
 
     udp.update(
         pseudo_header,
         3478,
         client_and_channel.client_port(),
-        new_udp_len,
-        channel_number,
-        channel_data_length,
+        udp_len + CdHdr::LEN as u16,
     );
 
     add_channel_data_header_ipv4(
         ctx,
         CdHdr {
-            number: channel_number.to_be_bytes(),
-            length: channel_data_length.to_be_bytes(),
+            number: client_and_channel.channel().to_be_bytes(),
+            length: (udp_len - UdpHdr::LEN as u16).to_be_bytes(),
         },
     )?;
 
     Ok(())
 }
 
-#[inline(always)]
 fn try_handle_turn_ipv6(ctx: &XdpContext, eth: Eth) -> Result<(), Error> {
     // Safety: This is the only instance of `Ip6` in this scope.
     let ipv6 = unsafe { Ip6::parse(ctx) }?;
-
-    eth::save_mac_for_ipv6(ipv6.src(), eth.src());
-    eth::save_mac_for_ipv6(ipv6.dst(), eth.dst());
 
     if ipv6.protocol() != IpProto::Udp {
         return Err(Error::NotUdp);
     }
 
     // Safety: This is the only instance of `Udp` in this scope.
-    let udp = unsafe { Udp::parse(ctx, Ipv6Hdr::LEN) }?; // TODO: Change the API so we parse the UDP header _from_ the ipv6 struct?
-    let udp_payload_len = udp.payload_len();
+    let udp = unsafe { Udp::parse(ctx, Ipv6Hdr::LEN) }?;
 
-    trace!(
-        ctx,
-        "New packet from {:i}:{} for {:i}:{} with UDP payload {}",
-        ipv6.src(),
-        udp.src(),
-        ipv6.dst(),
-        udp.dst(),
-        udp_payload_len
-    );
+    // Early port filtering
+    let dst_port = udp.dst();
+    if dst_port != 3478 && !config::allocation_range().contains(&dst_port) {
+        return Err(Error::NotTurn);
+    }
 
-    if config::allocation_range().contains(&udp.dst()) {
+    // Save MAC addresses only after confirming we'll process the packet
+    eth::save_mac_for_ipv6(ipv6.src(), eth.src());
+    eth::save_mac_for_ipv6(ipv6.dst(), eth.dst());
+
+    let udp_payload_len = udp.len() - UdpHdr::LEN as u16;
+
+    if config::allocation_range().contains(&dst_port) {
         try_handle_ipv6_udp_to_channel_data(ctx, eth, ipv6, udp)?;
         stats::emit_data_relayed(ctx, udp_payload_len);
-
-        return Ok(());
-    }
-
-    if udp.dst() == 3478 {
+    } else {
         try_handle_ipv6_channel_data_to_udp(ctx, eth, ipv6, udp)?;
         stats::emit_data_relayed(ctx, udp_payload_len - CdHdr::LEN as u16);
-
-        return Ok(());
     }
 
-    Err(Error::NotTurn)
+    Ok(())
 }
 
 fn try_handle_ipv6_udp_to_channel_data(
     ctx: &XdpContext,
     eth: Eth,
-    ipv6: Ip6,
+    mut ipv6: Ip6,
     udp: Udp,
 ) -> Result<(), Error> {
     let key = PortAndPeerV6::new(ipv6.src(), udp.dst(), udp.src());
@@ -317,38 +316,53 @@ fn try_handle_ipv6_udp_to_channel_data(
         if unsafe { UDP_TO_CHAN_64.get(&key) }.is_some() {
             return Error::UnsupportedChannel(UnsupportedChannel::UdpToChan64);
         }
-
         Error::NoEntry(SupportedChannel::UdpToChan66)
     })?;
 
-    let new_src = ipv6.dst(); // The IP we received the packet on will be the new source IP.
-    let new_dst = client_and_channel.client_ip();
-    let new_ipv6_total_len = ipv6.payload_len() + CdHdr::LEN as u16;
+    let client_ip = client_and_channel.client_ip();
+    eth.update(client_ip)?;
 
-    eth.update(new_dst)?;
+    let old_dst_bits = ipv6.dst().to_bits();
+    let old_payload_len = ipv6.payload_len();
 
-    let pseudo_header = ipv6.update(new_src, new_dst, new_ipv6_total_len);
+    // Update payload length first, then addresses to avoid too many arguments
+    ipv6.update_payload_len(old_payload_len + CdHdr::LEN as u16);
+    debug!(
+        ctx,
+        "IPv6 address update: {} -> {}, {} -> {}",
+        ipv6.src(),
+        Ipv6Addr::from_bits(old_dst_bits),
+        ipv6.dst(),
+        client_ip
+    );
+
+    let pseudo_header = ipv6.update_addresses(old_dst_bits, client_ip.to_bits());
 
     let udp_len = udp.len();
-    let new_udp_len = udp_len + CdHdr::LEN as u16;
 
-    let channel_number = client_and_channel.channel();
-    let channel_data_length = udp_len - UdpHdr::LEN as u16; // The `length` field in the UDP header includes the header itself. For the channel-data field, we only want the length of the payload.
+    debug!(
+        ctx,
+        "UDP update: {}:{} -> {}:{}, len {} -> {}",
+        udp.src(),
+        udp.dst(),
+        3478,
+        client_and_channel.client_port(),
+        udp_len,
+        udp_len + CdHdr::LEN as u16
+    );
 
     udp.update(
         pseudo_header,
         3478,
         client_and_channel.client_port(),
-        new_udp_len,
-        channel_number,
-        channel_data_length,
+        udp_len + CdHdr::LEN as u16,
     );
 
     add_channel_data_header_ipv6(
         ctx,
         CdHdr {
-            number: channel_number.to_be_bytes(),
-            length: channel_data_length.to_be_bytes(),
+            number: client_and_channel.channel().to_be_bytes(),
+            length: (udp_len - UdpHdr::LEN as u16).to_be_bytes(),
         },
     )?;
 
@@ -358,7 +372,7 @@ fn try_handle_ipv6_udp_to_channel_data(
 fn try_handle_ipv6_channel_data_to_udp(
     ctx: &XdpContext,
     eth: Eth,
-    ipv6: Ip6,
+    mut ipv6: Ip6,
     udp: Udp,
 ) -> Result<(), Error> {
     // Safety: This is the only instance of `ChannelData` in this scope.
@@ -366,35 +380,52 @@ fn try_handle_ipv6_channel_data_to_udp(
 
     let key = ClientAndChannelV6::new(ipv6.src(), udp.src(), cd.number());
 
-    // SAFETY: ???
     let port_and_peer = unsafe { CHAN_TO_UDP_66.get(&key) }.ok_or_else(|| {
         if unsafe { CHAN_TO_UDP_64.get(&key) }.is_some() {
             return Error::UnsupportedChannel(UnsupportedChannel::ChanToUdp64);
         }
-
         Error::NoEntry(SupportedChannel::ChanToUdp66)
     })?;
 
-    let new_src = ipv6.dst(); // The IP we received the packet on will be the new source IP.
-    let new_dst = port_and_peer.peer_ip();
-    let new_ipv6_payload_len = ipv6.payload_len() - CdHdr::LEN as u16;
+    let peer_ip = port_and_peer.peer_ip();
+    eth.update(peer_ip)?;
 
-    eth.update(new_dst)?;
+    let old_dst_bits = ipv6.dst().to_bits();
+    let old_payload_len = ipv6.payload_len();
+    let old_udp_len = udp.len();
 
-    let pseudo_header = ipv6.update(new_src, new_dst, new_ipv6_payload_len);
+    // Update payload length first, then addresses to avoid too many arguments
+    ipv6.update_payload_len(old_payload_len - CdHdr::LEN as u16);
+    debug!(
+        ctx,
+        "IPv6 address update: {} -> {}, {} -> {}",
+        ipv6.src(),
+        Ipv6Addr::from_bits(old_dst_bits),
+        ipv6.dst(),
+        peer_ip
+    );
 
-    let new_udp_len = udp.len() - CdHdr::LEN as u16;
+    let pseudo_header = ipv6.update_addresses(old_dst_bits, peer_ip.to_bits());
+
+    debug!(
+        ctx,
+        "UDP update: {}:{} -> {}:{}, len {} -> {}",
+        udp.src(),
+        udp.dst(),
+        port_and_peer.allocation_port(),
+        port_and_peer.peer_port(),
+        old_udp_len,
+        old_udp_len - CdHdr::LEN as u16
+    );
+
     udp.update(
         pseudo_header,
         port_and_peer.allocation_port(),
         port_and_peer.peer_port(),
-        new_udp_len,
-        cd.number(),
-        cd.length(),
+        old_udp_len - CdHdr::LEN as u16,
     );
 
     remove_channel_data_header_ipv6(ctx)?;
-
     Ok(())
 }
 

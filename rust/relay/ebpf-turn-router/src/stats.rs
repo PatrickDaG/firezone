@@ -13,3 +13,4 @@ pub fn emit_data_relayed(ctx: &XdpContext, bytes: impl Into<u64>) {
         0,
     );
 }
+

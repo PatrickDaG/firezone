@@ -30,8 +30,17 @@ impl ChecksumUpdate {
         self.remove_u16(fold_u32_into_u16(val))
     }
 
+    // pub fn remove_u128(self, val: u128) -> Self {
+    //     self.remove_u16(fold_u128_into_u16(val))
+    // }
+
     pub fn remove_u128(self, val: u128) -> Self {
-        self.remove_u16(fold_u128_into_u16(val))
+        let hi: u64 = (val >> 64) as u64;
+        let lo: u64 = (val & 0xffff_ffff_ffff_ffff) as u64;
+        let s0 = self.remove_u32((hi >> 32) as u32);
+        let s1 = s0.remove_u32((hi & 0xffff_ffff) as u32);
+        let s2 = s1.remove_u32((lo >> 32) as u32);
+        s2.remove_u32((lo & 0xffff_ffff) as u32)
     }
 
     pub fn add_u16(self, val: u16) -> Self {
@@ -42,15 +51,22 @@ impl ChecksumUpdate {
         self.add_u16(fold_u32_into_u16(val))
     }
 
+    // pub fn add_u128(self, val: u128) -> Self {
+    //     self.add_u16(fold_u128_into_u16(val))
+    // }
     pub fn add_u128(self, val: u128) -> Self {
-        self.add_u16(fold_u128_into_u16(val))
+        let hi: u64 = (val >> 64) as u64;
+        let lo: u64 = (val & 0xffff_ffff_ffff_ffff) as u64;
+        let s0 = self.add_u32((hi >> 32) as u32);
+        let s1 = s0.add_u32((hi & 0xffff_ffff) as u32);
+        let s2 = s1.add_u32((lo >> 32) as u32);
+        s2.add_u32((lo & 0xffff_ffff) as u32)
     }
 
     pub fn add_update(self, update: ChecksumUpdate) -> Self {
         self.add_u16(update.inner)
     }
 
-    #[inline(always)]
     fn ones_complement_add(self, val: u16) -> Self {
         let (res, carry) = self.inner.overflowing_add(val);
 
@@ -64,7 +80,6 @@ impl ChecksumUpdate {
     }
 }
 
-#[inline(always)]
 fn fold_u32_into_u16(mut csum: u32) -> u16 {
     csum = (csum & 0xffff) + (csum >> 16);
     csum = (csum & 0xffff) + (csum >> 16);
@@ -72,19 +87,19 @@ fn fold_u32_into_u16(mut csum: u32) -> u16 {
     csum as u16
 }
 
-#[inline(always)]
-fn fold_u128_into_u16(mut csum: u128) -> u16 {
-    csum = (csum & 0xffff) + (csum >> 16);
-    csum = (csum & 0xffff) + (csum >> 16);
-    csum = (csum & 0xffff) + (csum >> 16);
-    csum = (csum & 0xffff) + (csum >> 16);
-    csum = (csum & 0xffff) + (csum >> 16);
-    csum = (csum & 0xffff) + (csum >> 16);
-    csum = (csum & 0xffff) + (csum >> 16);
-    csum = (csum & 0xffff) + (csum >> 16);
-
-    csum as u16
-}
+// #[inline(always)]
+// fn fold_u128_into_u16(mut csum: u128) -> u16 {
+//     csum = (csum & 0xffff) + (csum >> 16);
+//     csum = (csum & 0xffff) + (csum >> 16);
+//     csum = (csum & 0xffff) + (csum >> 16);
+//     csum = (csum & 0xffff) + (csum >> 16);
+//     csum = (csum & 0xffff) + (csum >> 16);
+//     csum = (csum & 0xffff) + (csum >> 16);
+//     csum = (csum & 0xffff) + (csum >> 16);
+//     csum = (csum & 0xffff) + (csum >> 16);
+//
+//     csum as u16
+// }
 
 #[cfg(test)]
 mod tests {
