@@ -141,7 +141,7 @@ fn try_handle_turn_ipv4(ctx: &XdpContext, eth: Eth) -> Result<(), Error> {
     let udp = unsafe { Udp::parse(ctx, Ipv4Hdr::LEN) }?; // TODO: Change the API so we parse the UDP header _from_ the ipv4 struct?
     let udp_payload_len = udp.payload_len();
 
-    trace!(
+    debug!(
         ctx,
         "New packet from {:i}:{} for {:i}:{} with UDP payload {}",
         ipv4.src(),
@@ -279,7 +279,7 @@ fn try_handle_turn_ipv6(ctx: &XdpContext, eth: Eth) -> Result<(), Error> {
     let udp = unsafe { Udp::parse(ctx, Ipv6Hdr::LEN) }?; // TODO: Change the API so we parse the UDP header _from_ the ipv6 struct?
     let udp_payload_len = udp.payload_len();
 
-    trace!(
+    debug!(
         ctx,
         "New packet from {:i}:{} for {:i}:{} with UDP payload {}",
         ipv6.src(),
