@@ -15,7 +15,7 @@ use error::{SupportedChannel, UnsupportedChannel};
 use eth::Eth;
 use ip4::Ip4;
 use ip6::Ip6;
-use move_headers::{
+use move_payload::{
     add_channel_data_header_ipv4, add_channel_data_header_ipv6, remove_channel_data_header_ipv4,
     remove_channel_data_header_ipv6,
 };
@@ -33,7 +33,7 @@ mod error;
 mod eth;
 mod ip4;
 mod ip6;
-mod move_headers;
+mod move_payload;
 mod ref_mut_at;
 mod stats;
 mod udp;
@@ -99,7 +99,6 @@ pub fn handle_turn(ctx: XdpContext) -> u32 {
 
         Error::BadChannelDataLength
         | Error::XdpStoreBytesFailed(_)
-        | Error::XdpAdjustHeadFailed(_)
         | Error::XdpAdjustTailFailed(_)
         | Error::XdpLoadBytesFailed(_) => {
             warn!(&ctx, "Dropping packet: {}", e);
@@ -121,6 +120,7 @@ fn try_handle_turn(ctx: &XdpContext) -> Result<u32, Error> {
     };
 
     // If we get to here, we modified the packet and need to send it back out again.
+    debug!(ctx, "Successfully processed packet, transmitting with XDP_TX");
 
     Ok(xdp_action::XDP_TX)
 }
@@ -130,16 +130,25 @@ fn try_handle_turn_ipv4(ctx: &XdpContext, eth: Eth) -> Result<(), Error> {
     // Safety: This is the only instance of `Ip4`.
     let ipv4 = unsafe { Ip4::parse(ctx) }?;
 
-    eth::save_mac_for_ipv4(ipv4.src(), eth.src());
-    eth::save_mac_for_ipv4(ipv4.dst(), eth.dst());
-
     if ipv4.protocol() != IpProto::Udp {
         return Err(Error::NotUdp);
     }
 
+    eth::save_mac_for_ipv4(ipv4.src(), eth.src());
+    eth::save_mac_for_ipv4(ipv4.dst(), eth.dst());
+
     // Safety: This is the only instance of `Udp` in this scope.
     let udp = unsafe { Udp::parse(ctx, Ipv4Hdr::LEN) }?; // TODO: Change the API so we parse the UDP header _from_ the ipv4 struct?
     let udp_payload_len = udp.payload_len();
+
+    // Early exit if not a TURN port
+    let dst_port = udp.dst();
+    let is_turn_port = dst_port == 3478;
+    let is_in_range = config::allocation_range().contains(&dst_port);
+
+    if !is_turn_port && !is_in_range {
+        return Err(Error::NotTurn);
+    }
 
     debug!(
         ctx,
@@ -147,18 +156,20 @@ fn try_handle_turn_ipv4(ctx: &XdpContext, eth: Eth) -> Result<(), Error> {
         ipv4.src(),
         udp.src(),
         ipv4.dst(),
-        udp.dst(),
+        dst_port,
         udp_payload_len
     );
 
-    if config::allocation_range().contains(&udp.dst()) {
+    if is_in_range {
+        debug!(ctx, "Processing UDP to channel data (IPv4)");
         try_handle_ipv4_udp_to_channel_data(ctx, eth, ipv4, udp)?;
         stats::emit_data_relayed(ctx, udp_payload_len);
 
         return Ok(());
     }
 
-    if udp.dst() == 3478 {
+    if is_turn_port {
+        debug!(ctx, "Processing channel data to UDP (IPv4)");
         try_handle_ipv4_channel_data_to_udp(ctx, eth, ipv4, udp)?;
         stats::emit_data_relayed(ctx, udp_payload_len - CdHdr::LEN as u16);
 
@@ -179,15 +190,20 @@ fn try_handle_ipv4_channel_data_to_udp(
     let cd = unsafe { ChannelData::parse(ctx, Ipv4Hdr::LEN) }?;
 
     let key = ClientAndChannelV4::new(ipv4.src(), udp.src(), cd.number());
+    debug!(ctx, "Channel to UDP lookup: client {:i}:{}, channel {}", ipv4.src(), udp.src(), cd.number());
 
     // SAFETY: ???
     let port_and_peer = unsafe { CHAN_TO_UDP_44.get(&key) }.ok_or_else(|| {
+        debug!(ctx, "No entry found in CHAN_TO_UDP_44 map");
         if unsafe { CHAN_TO_UDP_46.get(&key) }.is_some() {
+            debug!(ctx, "Found entry in CHAN_TO_UDP_46 (unsupported)");
             return Error::UnsupportedChannel(UnsupportedChannel::ChanToUdp46);
         }
 
         Error::NoEntry(SupportedChannel::ChanToUdp44)
     })?;
+
+    debug!(ctx, "Found mapping to peer {:i}:{}", port_and_peer.peer_ip(), port_and_peer.peer_port());
 
     let new_src = ipv4.dst(); // The IP we received the packet on will be the new source IP.
     let new_dst = port_and_peer.peer_ip();
@@ -220,14 +236,19 @@ fn try_handle_ipv4_udp_to_channel_data(
     udp: Udp,
 ) -> Result<(), Error> {
     let key = PortAndPeerV4::new(ipv4.src(), udp.dst(), udp.src());
+    debug!(ctx, "UDP to channel lookup: peer {:i}, alloc port {}, peer port {}", ipv4.src(), udp.dst(), udp.src());
 
     let client_and_channel = unsafe { UDP_TO_CHAN_44.get(&key) }.ok_or_else(|| {
+        debug!(ctx, "No entry found in UDP_TO_CHAN_44 map");
         if unsafe { UDP_TO_CHAN_46.get(&key) }.is_some() {
+            debug!(ctx, "Found entry in UDP_TO_CHAN_46 (unsupported)");
             return Error::UnsupportedChannel(UnsupportedChannel::UdpToChan46);
         }
 
         Error::NoEntry(SupportedChannel::UdpToChan44)
     })?;
+
+    debug!(ctx, "Found mapping to client {:i}:{}, channel {}", client_and_channel.client_ip(), client_and_channel.client_port(), client_and_channel.channel());
 
     let new_src = ipv4.dst(); // The IP we received the packet on will be the new source IP.
     let new_dst = client_and_channel.client_ip();
@@ -268,16 +289,25 @@ fn try_handle_turn_ipv6(ctx: &XdpContext, eth: Eth) -> Result<(), Error> {
     // Safety: This is the only instance of `Ip6` in this scope.
     let ipv6 = unsafe { Ip6::parse(ctx) }?;
 
-    eth::save_mac_for_ipv6(ipv6.src(), eth.src());
-    eth::save_mac_for_ipv6(ipv6.dst(), eth.dst());
-
     if ipv6.protocol() != IpProto::Udp {
         return Err(Error::NotUdp);
     }
 
+    eth::save_mac_for_ipv6(ipv6.src(), eth.src());
+    eth::save_mac_for_ipv6(ipv6.dst(), eth.dst());
+
     // Safety: This is the only instance of `Udp` in this scope.
     let udp = unsafe { Udp::parse(ctx, Ipv6Hdr::LEN) }?; // TODO: Change the API so we parse the UDP header _from_ the ipv6 struct?
     let udp_payload_len = udp.payload_len();
+
+    // Early exit if not a TURN port
+    let dst_port = udp.dst();
+    let is_turn_port = dst_port == 3478;
+    let is_in_range = config::allocation_range().contains(&dst_port);
+
+    if !is_turn_port && !is_in_range {
+        return Err(Error::NotTurn);
+    }
 
     debug!(
         ctx,
@@ -285,18 +315,20 @@ fn try_handle_turn_ipv6(ctx: &XdpContext, eth: Eth) -> Result<(), Error> {
         ipv6.src(),
         udp.src(),
         ipv6.dst(),
-        udp.dst(),
+        dst_port,
         udp_payload_len
     );
 
-    if config::allocation_range().contains(&udp.dst()) {
+    if is_in_range {
+        debug!(ctx, "Processing UDP to channel data (IPv6)");
         try_handle_ipv6_udp_to_channel_data(ctx, eth, ipv6, udp)?;
         stats::emit_data_relayed(ctx, udp_payload_len);
 
         return Ok(());
     }
 
-    if udp.dst() == 3478 {
+    if is_turn_port {
+        debug!(ctx, "Processing channel data to UDP (IPv6)");
         try_handle_ipv6_channel_data_to_udp(ctx, eth, ipv6, udp)?;
         stats::emit_data_relayed(ctx, udp_payload_len - CdHdr::LEN as u16);
 
